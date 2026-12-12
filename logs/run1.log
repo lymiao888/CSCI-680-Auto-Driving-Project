@@ -1,0 +1,54 @@
+Flash Attention 2 only supports torch.float16 and torch.bfloat16 dtypes, but the current dype in Qwen3VLForConditionalGeneration is bfloat16. You should run training or inference using Automatic Mixed-Precision via the `with torch.autocast(device_type='torch_device'):` decorator, or load the model with the `dtype` argument. Example: `model = AutoModel.from_pretrained("openai/whisper-tiny", attn_implementation="flash_attention_2", dtype=torch.float16)`
+Flash Attention 2 only supports torch.float16 and torch.bfloat16 dtypes, but the current dype in Qwen3VLModel is bfloat16. You should run training or inference using Automatic Mixed-Precision via the `with torch.autocast(device_type='torch_device'):` decorator, or load the model with the `dtype` argument. Example: `model = AutoModel.from_pretrained("openai/whisper-tiny", attn_implementation="flash_attention_2", dtype=torch.float16)`
+You are attempting to use Flash Attention 2 without specifying a torch dtype. This might lead to unexpected behaviour
+Loading checkpoint shards:   0%|          | 0/5 [00:00<?, ?it/s]Loading checkpoint shards: 100%|██████████| 5/5 [00:00<00:00, 51.03it/s]
+[shard 1] 1/50 eb610823-376f-411c-b8ab-7f0371ea81fb load=27s total=325s
+[shard 1] 2/50 0ad7e693-20f1-4227-ac14-362aa52dabd4 load=31s total=354s
+[shard 1] 3/50 f09fedc9-562a-4805-9193-4a2d37592a30 load=33s total=358s
+[shard 1] 4/50 5af26f49-4028-46ef-972f-6835160fa2b0 load=24s total=323s
+[shard 1] 5/50 b884b804-08e0-4ac7-8b04-6849ed15cbe2 load=21s total=304s
+[shard 1] 6/50 58d8124f-c2a8-466f-8f6a-4a5b0ec0ff69 load=20s total=299s
+[shard 1] 7/50 b3dec0c7-8e84-406e-a4e5-cf614633f9c3 load=20s total=336s
+[shard 1] 8/50 6ffc5f76-f387-45bf-8cc8-9a494bed31c4 load=29s total=322s
+[shard 1] 9/50 44f21fa0-d9e0-469b-994e-1eafd7a744d7 load=26s total=333s
+[shard 1] 10/50 66e14936-f7b1-4df4-89e2-72cc136024df load=30s total=359s
+[shard 1] 11/50 fdbd3a58-32be-4303-9cef-a05f5d582657 load=19s total=311s
+[shard 1] 12/50 e79bbe8d-df02-4e61-8c6d-513567a6935d load=22s total=313s
+[shard 1] 13/50 66b71f97-a4a3-484e-9e47-9ad61ec99992 load=15s total=303s
+[shard 1] 14/50 fa1ee768-53b5-4203-bc0a-07a11e77353d load=22s total=447s
+[shard 1] 15/50 761c0700-d1b8-4bd8-a235-b138a39f44e2 load=25s total=330s
+[shard 1] 16/50 ac321da3-3848-4736-a9c2-053be0bea770 load=25s total=335s
+[shard 1] 17/50 6c3ce266-7997-45dc-a1ac-fc6f59b502eb load=16s total=270s
+[shard 1] 18/50 09ad74a2-a499-4355-a302-da69ff7d0a57 load=21s total=316s
+[shard 1] 19/50 3f4cfa12-ff62-4437-b4f2-da525204a8a6 load=21s total=305s
+[shard 1] 20/50 c947689f-d3e0-4d35-8ae2-5ebf2e66224f load=28s total=330s
+[shard 1] 21/50 79de3792-b04f-4c43-b4b8-86a4914c4197 load=24s total=294s
+[shard 1] 22/50 9e3336bf-f7b1-4e9d-ac91-5002f0144dd1 load=28s total=322s
+[shard 1] 23/50 c315f25d-b2cb-4411-abb2-9b82133b0517 load=30s total=397s
+[shard 1] 24/50 5805dff2-63db-4d07-8ef2-424e9ac6360a load=25s total=342s
+[shard 1] 25/50 b5693a46-67da-4fd8-9c46-e39d6eaa6fb6 load=23s total=314s
+[shard 1] 26/50 242a67ce-3768-4db0-a514-9013e182d09d load=24s total=285s
+[shard 1] 27/50 e03c31e2-bdfb-46f8-9ece-a5f7dbb1eb3b load=21s total=329s
+[shard 1] 28/50 060a19cd-f6ed-42cf-8e99-0889d84295b4 load=25s total=339s
+[shard 1] 29/50 37563d34-c5de-4cbc-8eac-7f0b48f070d9 load=32s total=328s
+[shard 1] 30/50 bde3369a-7c7d-4b95-ae9e-50abd73716ed load=23s total=282s
+[shard 1] 31/50 2a97a2f6-b39f-4854-83ee-0ba5c64ed4ac load=57s total=370s
+[shard 1] 32/50 5300f18d-075b-4bf4-b46a-6574bbdd5274 load=25s total=287s
+[shard 1] 33/50 a1a3f785-dd4a-4529-a02c-80d3527f2cc5 load=21s total=286s
+[shard 1] 34/50 3689d3f2-e277-4eba-b6ba-e3521ffab3d2 load=29s total=396s
+[shard 1] 35/50 265f9e6b-d973-4778-b467-fe53f8e5c093 load=24s total=306s
+[shard 1] 36/50 23a0dbc0-a271-423d-984b-6f29684e9846 load=25s total=301s
+[shard 1] 37/50 262b5daa-7bf6-4e52-bfe6-c9cab1cc580a load=25s total=353s
+[shard 1] 38/50 0e51b9bc-32f2-40b4-9bca-ccfdca332755 load=18s total=308s
+[shard 1] 39/50 cff33400-2c50-48f2-8e90-7618d32b94fd load=32s total=333s
+[shard 1] 40/50 0898d7b3-8f3d-49d3-b69a-c88d1d9656f7 load=25s total=312s
+[shard 1] 41/50 4f03d9af-bb01-4d15-a963-0e9d2af88892 load=22s total=307s
+[shard 1] 42/50 13ca027c-30ca-4fb8-9cf9-eab4fbfcfc43 load=21s total=321s
+[shard 1] 43/50 1f2e312c-3bd0-4086-8e47-6e32fce45e77 load=38s total=380s
+[shard 1] 44/50 2e6458e4-68a3-4fda-bea4-350e479f9673 load=33s total=346s
+[shard 1] 45/50 6112f898-2f4e-4788-aa2c-27abd488fd54 load=21s total=287s
+[shard 1] 46/50 99a9ff74-d5cb-4f58-8364-bdd32e611c4f load=35s total=318s
+[shard 1] 47/50 31de1e90-d7d0-4e0a-a522-ca7147cb56a6 load=32s total=290s
+[shard 1] 48/50 da48a0ec-de61-439f-aee4-3213bfda370c load=24s total=316s
+[shard 1] 49/50 222fb418-7e22-480c-a11d-e37fc5bfd2cd load=29s total=333s
+[shard 1] 50/50 63e7847f-6208-4d66-bb28-000c6e91f9ef load=25s total=318s

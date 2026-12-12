@@ -1,0 +1,16 @@
+  0.0s acc=0/0  Accelerate to proceed through the intersection since the straight traffic light turns green
+  0.5s acc=12/16  Accelerate to proceed through the intersection since the straight traffic light is green
+  0.7s acc=0/16  Keep speed through the intersection since the traffic light is green
+  0.8s acc=0/13  Maintain lane and gently accelerate to proceed through the intersection
+  0.9s acc=0/13  Accelerate to proceed through the intersection since the straight traffic light is green
+  1.2s acc=0/16  Maintain lane and gently accelerate to proceed through the intersection
+  1.3s acc=0/13  Accelerate to proceed through the intersection since the straight traffic light is green
+  1.5s acc=0/16  Maintain lane and gently accelerate to proceed through the intersection
+  1.6s acc=4/13  Maintain lane and keep speed to proceed through the intersection
+  1.7s acc=0/13  Keep speed through the intersection since the traffic light is green
+  1.8s acc=0/13  Maintain lane and keep speed to proceed through the intersection
+  2.0s acc=0/13  Keep speed through the intersection since the traffic light is green
+  3.1s acc=1/13  Keep lane since the lane is clear ahead
+  3.5s acc=1/10  Keep speed through the intersection since the traffic light is green
+  3.6s acc=1/13  Keep lane since the lane is clear ahead
+  4.6s acc=1/10  Keep speed through the intersection since the traffic light is green

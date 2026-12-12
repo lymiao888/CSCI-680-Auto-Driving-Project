@@ -1,0 +1,10 @@
+# Install NVIDIA's Alpamayo 1.5 package first (pip install -e path/to/alpamayo1.5)
+torch==2.8.0
+transformers==4.57.1
+flash-attn==2.8.3
+physical_ai_av==0.2.0
+numpy
+pandas
+scipy
+matplotlib
+einops

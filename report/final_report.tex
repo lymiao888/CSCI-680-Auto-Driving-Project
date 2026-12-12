@@ -1,0 +1,446 @@
+\documentclass[conference]{IEEEtran}
+% CSCI 680 Final Report (same IEEE conference template as the project proposal)
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{tikz}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\renewcommand{\ttdefault}{cmtt} % local TeX lacks Courier metrics; harmless on Overleaf
+
+% >>> Replace with the real repository URL before submitting <<<
+\newcommand{\codeurl}{\url{https://github.com/USERNAME/ThinkOnce}}
+\newcommand{\obs}[2]{\par\smallskip\noindent$\bigstar$~\textbf{Observation #1:} \textit{#2}\par}
+\newcommand{\disc}{\par\noindent\underline{\textit{Discussion}}:~}
+
+\begin{document}
+
+\title{Reducing Tail Latency in Driving VLAs by Reusing Reasoning Across Control Steps}
+
+\author{\IEEEauthorblockN{Yimiao Liao}
+\IEEEauthorblockA{\textit{Department of Computer Science} \\
+\textit{William \& Mary}\\
+Williamsburg, VA, USA \\
+yliao02@wm.edu}}
+
+\maketitle
+
+\begin{abstract}
+Reasoning vision-language-action (VLA) models drive by first writing a natural-language reasoning trace and then decoding a trajectory, but the trace is generated token by token at every control step, which makes step latency both long and unpredictable. We present ThinkOnce, a training-free runtime that treats the previous step's reasoning trace as a speculative draft, verifies the whole draft in one forward pass under the new observation, and decodes only from the first token where the model disagrees. A deadline-aware scheduler on top of this mechanism acts on the unverified draft for one step when fresh reasoning would miss the step budget. We profile NVIDIA's 10B-parameter Alpamayo~1.5 on 100 clips (11,000 control steps) of the PhysicalAI-AV dataset on an A100 GPU. Trace decoding accounts for 45\% of mean step latency but 98.8\% of its variance, and 86\% of steps repeat the previous trace exactly. Temporal drafts cut sequential decode passes by 4.8$\times$ and mean latency from 1,524 to 982~ms (1.55$\times$) and energy per step by 35\%; 98.6\% of traces are token-identical to vanilla greedy decoding in bf16, and an fp32 re-run shows that all remaining mismatches come from bf16 numerics, not from the method. In a trace-driven evaluation at a budget of 0.8$\times$ the median vanilla latency, deadline scheduling lowers the deadline-miss rate from 92\% to 1.6\% and p99 latency from 2,884 to 1,348~ms, with smaller trajectory deviation than re-reasoning every 5 or 10 steps. Code: \codeurl.
+\end{abstract}
+
+\begin{IEEEkeywords}
+autonomous driving, vision-language-action models, tail latency, speculative decoding, real-time scheduling
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+
+Vision-language-action (VLA) models are a promising paradigm for end-to-end autonomous driving: a pretrained vision-language model (VLM) perceives multi-camera video, writes a natural-language reasoning trace, and an action expert decodes the future trajectory~\cite{hwang2024emma,tian2024drivevlm,nvidia2025ar1}. Reasoning helps in the long tail---NVIDIA's open Alpamayo-R1 improves planning accuracy on challenging cases by up to 12\% over a trajectory-only baseline~\cite{nvidia2025ar1}---and it makes decisions explainable (e.g., ``Stop for the red traffic light ahead''). The price is latency. Each control step of such a model has three stages: \emph{See} (encode camera frames and prefill a prompt of about 3,100 tokens), \emph{Think} (decode the trace one token at a time), and \emph{Act} (a flow-matching action expert outputs a 6.4-s trajectory).
+
+\textit{Why tail latency matters.} On our A100 GPU, the 10B-parameter Alpamayo~1.5 needs 1,524~ms per step on average, and its p99 latency is 2,884~ms, 1.9$\times$ the median. A vehicle at 40~km/h travels 16.9~m during one average step and 32~m during a p99 step. A real-time planner must budget for the worst case rather than the mean, and unpredictable inference latency is a known safety threat for autonomous vehicles~\cite{liu2022timevar,liu2022prophet}. Yet existing work on accelerating driving VLAs reports mean or point latency only.
+
+\textit{Key observation.} Driving scenes evolve slowly relative to the control rate. At 10~Hz, a trace such as ``Keep lane since the lane is clear ahead'' stays valid for many consecutive steps, yet the VLA regenerates it from scratch at every step. Low-frequency ``dual'' systems~\cite{tian2024drivevlm,chen2024asyncdriver} exploit this by reasoning only every $k$ steps, but they reuse old reasoning blindly, even after a pedestrian has stepped out. Speculative decoding~\cite{leviathan2023spec}, on the other hand, shows that a draft can be checked losslessly in one forward pass. ThinkOnce combines the two ideas: reuse the previous trace, but verify it first.
+
+\textit{Research questions.} We ask whether a driving VLA can reuse its own reasoning across control steps to cut latency, especially tail latency, without changing its decisions:
+\begin{itemize}
+\item \textbf{RQ1 (characterization):} Which stages dominate the mean and the variance of step latency, and how redundant are traces across consecutive steps?
+\item \textbf{RQ2 (mechanism):} Can the previous trace serve as a free speculative draft, verified in one forward pass, that losslessly removes most decoding?
+\item \textbf{RQ3 (runtime):} Can a deadline-aware scheduler built on RQ2 bound step latency while keeping trajectories close to vanilla reasoning?
+\end{itemize}
+
+\textit{Contributions.} (i) A stage-wise latency and variance characterization of a 10B reasoning VLA over 11,000 control steps, together with a measurement of cross-step trace redundancy (Section~\ref{sec:results}, Obs.~1--2). (ii) Temporal reasoning drafts: a training-free, model-free mechanism that verifies the previous trace at the KV-cache level and cuts decode passes by 4.8$\times$ with outputs identical to greedy decoding up to floating-point ties (Obs.~3). (iii) A deadline-aware scheduler that reduces the deadline-miss rate and p99 latency below all baselines, evaluated with a trace-driven simulation (Obs.~4). (iv) An honest account of what did not work: change-aware gating signals are near-random predictors, and open-loop ADE cannot separate the methods (Section~\ref{sec:negative}).
+
+%=====================================================================
+\section{Background}
+
+\subsection{Reasoning VLAs for Driving}
+
+Alpamayo~1.5, the model we study, is representative of current reasoning VLAs. A Qwen3-VL vision-language backbone receives four camera views with four frames each, the ego vehicle's past 1.6~s of motion, and a text prompt. It first writes a short Chain-of-Causation trace that names the driving decision and its cause, for example ``Stop for the red traffic light since our approach signal is red.'' A separate action expert then reads the backbone's key-value (KV) cache, including the trace, and produces a 6.4-s trajectory with a few steps of flow matching~\cite{nvidia2025ar1,black2024pi0}. Because the expert attends to the trace, the trace is not a by-product: changing it changes the trajectory.
+
+\subsection{Why Decoding Is Slow and Variable}
+
+The three stages have very different cost profiles. Prefill processes about 3,100 tokens in parallel and is compute bound; its cost depends only on the fixed input size. The action expert also runs a fixed number of denoising steps. Decoding, in contrast, produces one token per forward pass. Each pass reads all language-model weights and the whole KV cache from GPU memory but performs little arithmetic, so its cost is dominated by memory traffic and per-pass overhead rather than by the number of tokens processed in the pass. Two consequences follow. First, the total cost of decoding is proportional to the number of tokens, which is decided by the model at run time, so it is the natural source of latency variance. Second, a pass that processes $n$ tokens at once costs almost the same as a pass that processes one, which is the property speculative decoding exploits. On our platform, one decode pass takes 43.7~ms and a pass that verifies a whole draft (about 16 tokens on average) takes 45.7~ms.
+
+\subsection{Speculative Decoding}
+
+Speculative decoding~\cite{leviathan2023spec} accelerates autoregressive generation without changing its output. A cheap \emph{drafter} proposes several future tokens; the large model scores all of them in one forward pass; the longest prefix that agrees with the large model's own choices is accepted, and the large model supplies the next token itself. Under greedy decoding the result is exactly the greedy output of the large model; under sampling a rejection rule preserves the output distribution. The speedup depends entirely on how often drafts are accepted. Drafters are usually small trained models or, in model-free variants, $n$-grams copied from the prompt or from earlier outputs~\cite{oliaro2025suffix}. Our question is whether a driving VLA offers a better draft source than either: its own trace from 0.1~s earlier.
+
+%=====================================================================
+\section{Related Work}
+
+\textit{Driving VLAs.} UniAD unified perception, prediction, and planning in one planning-oriented network~\cite{hu2023uniad}. DriveVLM~\cite{tian2024drivevlm} and EMMA~\cite{hwang2024emma} brought VLM reasoning to complex scenes, and Alpamayo-R1~\cite{nvidia2025ar1} pairs Chain-of-Causation reasoning with a flow-matching action expert, much like the robotics VLA $\pi_0$~\cite{black2024pi0}. These models generalize better and explain their decisions but far exceed vehicle compute budgets.
+
+\textit{Thinking less often.} Dual systems such as DriveVLM-Dual~\cite{tian2024drivevlm} and AsyncDriver~\cite{chen2024asyncdriver} run the VLM at a low frequency beside a fast planner. They trade latency for staleness: between two reasoning steps the planner acts on a trace that nobody has checked against the current frame. Our baseline B3 models this design.
+
+\textit{Thinking less or faster.} FastDriveVLA prunes visual tokens and speeds up prefill by 3.7$\times$ but decoding by only 1.3$\times$~\cite{cao2026fastdrivevla}. AdaThinkDrive~\cite{luo2025adathinkdrive} and AutoVLA~\cite{zhou2025autovla} learn to skip reasoning in easy scenes, but every step that does reason starts from scratch, and AutoVLA reports 7.6--13.7~s per sample when reasoning. FlashDrive~\cite{li2026flashdrive} combines visual KV-cache streaming, a diffusion drafter trained on about 60k clips, fewer flow-matching steps, and quantization to reach 151~ms on an RTX PRO 6000, but reports point latency without tail or deadline analysis. Reasoning-aware speculative decoding needs reinforcement-learning post-training~\cite{dinh2026rasd}, and SlackDrive adapts compute to runtime slack for world-action models rather than chain-of-thought VLAs~\cite{pei2026slackdrive}.
+
+\textit{Foundations.} Speculative decoding verifies drafted tokens losslessly~\cite{leviathan2023spec}; prompt-lookup and SuffixDecoding draft from text already seen, without a draft model~\cite{oliaro2025suffix}. VLA-Cache reuses static visual tokens in robot manipulation~\cite{xu2025vlacache}, and predictable-inference work for autonomous vehicles targets perception networks~\cite{liu2022timevar,liu2022prophet}.
+
+\textit{Positioning.} To our knowledge, no prior work reuses the reasoning trace itself across control steps with verification, or evaluates driving VLAs by tail latency and deadline-miss rate. ThinkOnce needs no training, no second model, and no weight changes, so it composes with token pruning, KV streaming, and quantization.
+
+%=====================================================================
+\section{ThinkOnce Design}
+\label{sec:design}
+
+Fig.~\ref{fig:idea} contrasts ThinkOnce with vanilla inference. ThinkOnce keeps the See and Act stages unchanged and replaces most of the Think stage with one verification pass.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,font=\scriptsize]
+\tikzset{
+  oth/.style={fill=gray!22,draw=gray!65,line width=0.3pt},
+  rea/.style={fill=orange!60,draw=orange!85!black,line width=0.3pt},
+  sav/.style={draw=gray!70,dashed,line width=0.3pt}}
+\node[anchor=west] at (0,1.02) {\textbf{Vanilla:} reasoning regenerated at every step};
+\foreach \k/\lab in {0/$t$,1/$t{+}1$,2/$t{+}2$,3/$t{+}3$}{
+  \pgfmathsetmacro{\x}{2.1*\k}
+  \node at (\x+1.0,0.66) {\lab};
+  \draw[oth] (\x,0) rectangle ++(0.57,0.42);
+  \draw[rea] (\x+0.57,0) rectangle ++(0.90,0.42);
+  \draw[oth] (\x+1.47,0) rectangle ++(0.53,0.42);
+}
+\node[anchor=west] at (0,-0.30) {\textbf{ThinkOnce:} previous trace verified in one pass};
+\draw[oth] (0,-0.95) rectangle ++(0.57,0.42);
+\draw[rea] (0.57,-0.95) rectangle ++(0.90,0.42);
+\draw[oth] (1.47,-0.95) rectangle ++(0.53,0.42);
+\foreach \k in {1,2}{
+  \pgfmathsetmacro{\x}{2.1*\k}
+  \draw[oth] (\x,-0.95) rectangle ++(0.57,0.42);
+  \draw[rea] (\x+0.57,-0.95) rectangle ++(0.07,0.42);
+  \draw[oth] (\x+0.64,-0.95) rectangle ++(0.53,0.42);
+  \draw[sav] (\x+1.17,-0.95) rectangle ++(0.83,0.42);
+  \node at (\x+1.58,-0.74) {saved};
+}
+\draw[oth] (6.3,-0.95) rectangle ++(0.57,0.42);
+\draw[rea] (6.87,-0.95) rectangle ++(0.40,0.42);
+\draw[oth] (7.27,-0.95) rectangle ++(0.53,0.42);
+\draw[sav] (7.80,-0.95) rectangle ++(0.50,0.42);
+\node at (1.0,-1.17) {full trace};
+\node at (3.1,-1.17) {accepted};
+\node at (5.2,-1.17) {accepted};
+\node at (7.3,-1.17) {diverged, resume};
+\draw[oth] (0,-1.68) rectangle ++(0.25,0.16);
+\node[anchor=west] at (0.3,-1.60) {See (prefill), Act (expert)};
+\draw[rea] (3.2,-1.68) rectangle ++(0.25,0.16);
+\node[anchor=west] at (3.5,-1.60) {Think (decode or verify)};
+\draw[sav] (6.6,-1.68) rectangle ++(0.25,0.16);
+\node[anchor=west] at (6.9,-1.60) {saved};
+\end{tikzpicture}
+\caption{Per-step compute over four consecutive control steps; block widths follow the measured mean stage times (437 / 686 / 401~ms). ThinkOnce verifies the previous trace in one pass (46~ms) and decodes only after a divergence (step $t{+}3$).}
+\label{fig:idea}
+\end{figure}
+
+\subsection{Temporal Reasoning Drafts}
+
+Let $r_{t-1}=(y_1,\dots,y_n)$ be the trace produced at step $t-1$. At step $t$ ThinkOnce runs:
+\begin{enumerate}
+\item \textbf{Prefill} the new observation (cameras, ego history, prompt). The last prefill logit already predicts the first trace token $\hat y_1$.
+\item \textbf{Verify.} Append all $n$ draft tokens on top of the KV cache and run \emph{one} forward pass, which returns the model's greedy prediction $\hat y_{i+1}$ after every draft prefix $y_{1..i}$.
+\item \textbf{Accept} the longest prefix $m$ such that $\hat y_i = y_i$ for all $i\le m$.
+\item \textbf{Crop} the KV cache to the prompt plus $m$ tokens and \textbf{decode} sequentially from position $m{+}1$ (starting with the already computed $\hat y_{m+1}$) until the end-of-reasoning token.
+\item \textbf{Act:} hand the KV cache to the action expert unchanged.
+\end{enumerate}
+A real example from our replay: the draft ``Stop for the red traffic light since our approach signal is red'' became ``Stop for the red traffic light ahead''; the first six tokens were accepted and only the ending was decoded.
+
+\textit{Why it is lossless.} Every accepted token equals the token greedy decoding would choose at that position under the \emph{current} observation, because its logit was computed with the same prefix and the same KV cache. The output therefore equals full greedy regeneration, and the action expert sees hidden states recomputed under the current frame, so nothing stale reaches the trajectory. This holds exactly in exact arithmetic; in bf16, batched and sequential computations can round differently, which we quantify in Obs.~3.
+
+\textit{Greedy decoding.} The official inference code samples the trace (temperature 0.6, top-$p$ 0.98). Under sampling two runs of the same model already differ, so ``identical output'' is undefined. We therefore use greedy decoding for both vanilla inference and ThinkOnce, and verified that our engine matches Hugging Face \texttt{generate(do\_sample=False)} token by token.
+
+\textit{Cost.} Verifying a whole draft takes 45.7~ms on average, about the cost of decoding one token (43.7~ms), because the transformer checks all positions in parallel and a decode pass is bound by memory traffic and per-pass overhead, not by arithmetic. A fully accepted draft thus replaces about 15.7 sequential passes with one.
+
+\subsection{Change-Aware Gating}
+
+The proposal planned to skip verification when cheap signals (visual-embedding drift, ego speed and yaw-rate change) predict that the trace will change. Only one free check survived evaluation: if the prefill's first predicted token differs from the draft's first token, verification is skipped and decoding starts immediately. Section~\ref{sec:negative} shows why the other signals were dropped.
+
+\subsection{Deadline-Aware Scheduling}
+
+Verification leaves a residual tail: when the trace does change, the new part must still be decoded. The scheduler uses the information available right after verification: the elapsed time (prefill plus verify), the number of tokens likely still to decode, estimated as $\max(n-m,1)$, the per-token decode time $\tau$ from offline profiling, and the median expert time $\hat t_{\text{exp}}$. If
+\[
+t_{\text{prefill}} + t_{\text{verify}} + \max(n-m,1)\,\tau + \hat t_{\text{exp}} \le D,
+\]
+ThinkOnce finishes decoding as usual and its output equals vanilla. Otherwise it \emph{falls back}: it runs the action expert on the unverified draft immediately (cost $\approx$ prefill + one forward pass + expert $\approx$ 883~ms) and completes the correct trace asynchronously as the next step's draft. Stale reasoning is thus used for at most one step and only when the deadline forces it, whereas a fixed-interval system reuses it for $k-1$ steps regardless of the time available.
+
+Algorithm~\ref{alg:thinkonce} summarizes one control step of ThinkOnce with deadline scheduling.
+
+\begin{algorithm}[t]
+\caption{One ThinkOnce control step with deadline $D$}
+\label{alg:thinkonce}
+\small
+\begin{algorithmic}[1]
+\Require observation $o_t$, previous trace $r_{t-1}=(y_1..y_n)$, budget $D$
+\State $(\mathit{KV}, \hat y_1) \gets \textsc{Prefill}(o_t)$
+\If{$\hat y_1 \ne y_1$} \Comment{free first-token gate}
+  \State $m \gets 0$
+\Else
+  \State $(\hat y_2..\hat y_{n+1}) \gets \textsc{Forward}(\mathit{KV}, y_1..y_n)$ \Comment{one pass}
+  \State $m \gets \max\{j : \hat y_i = y_i\ \forall i \le j\}$
+\EndIf
+\If{$m = n$ and $\hat y_{n+1}=\langle\text{eos}\rangle$}
+  \State \Return $\textsc{Expert}(\mathit{KV}), r_{t-1}$ \Comment{trace unchanged}
+\EndIf
+\State $\hat T \gets t_{\text{elapsed}} + \max(n-m,1)\,\tau + \hat t_{\text{exp}}$
+\If{$\hat T > D$} \Comment{fallback, at most one step}
+  \State $a_t \gets \textsc{Expert}(\mathit{KV} \text{ with } r_{t-1})$
+  \State finish the trace asynchronously; \Return $a_t$, new trace
+\EndIf
+\State $\textsc{Crop}(\mathit{KV}, |o_t| + m)$
+\State $r_t \gets y_{1..m} \,\|\, \textsc{GreedyDecode}(\mathit{KV}, \hat y_{m+1})$
+\State \Return $\textsc{Expert}(\mathit{KV}), r_t$ \Comment{equals vanilla}
+\end{algorithmic}
+\end{algorithm}
+
+Because a 10B VLA cannot meet a 100-ms budget on any current GPU, we normalize budgets per platform as $D=\alpha\tilde L$, where $\tilde L=1{,}507$~ms is the median vanilla step latency and $\alpha$ ranges from 0.5 to 1.6.
+
+\subsection{Implementation}
+
+We implemented ThinkOnce on top of the official Alpamayo~1.5 inference code~\cite{nvidia2026alpamayorepo} (PyTorch 2.8, Transformers 4.57, FlashAttention-2~\cite{dao2024flashattention2}) in about 840 lines of Python: \texttt{engine.py} (prefill, verification, KV-cache cropping, greedy decoding), \texttt{run\_replay.py} (paired replay of all methods), and \texttt{analyze.py} (metrics, scheduler simulation, figures). Stage times are measured with CUDA synchronization, and power is sampled with \texttt{nvidia-smi} and integrated per stage.
+
+%=====================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\textit{Model and hardware.} Alpamayo~1.5 (10B parameters, Qwen3-VL backbone, flow-matching action expert), bf16, one trajectory sample, on NVIDIA A100 80~GB GPUs (one model per GPU, two GPUs in parallel).
+
+\textit{Data.} 100 clips from the NVIDIA PhysicalAI-AV dataset~\cite{nvidiapaidataset}. Each clip is replayed open-loop at 10~Hz for 110 control steps (11~s), giving 11,000 steps. Each step uses four cameras $\times$ four frames and 1.6~s of ego history and outputs a trace and a 6.4-s trajectory. All 11,000 steps completed without failure.
+
+\textit{Paired design.} On every frame, all methods start from the \emph{same} prefill, and the action expert uses the same diffusion seed. Differences between methods therefore come only from how the reasoning trace was obtained.
+
+\textit{Baselines.}
+\begin{itemize}
+\item \textbf{B1 Vanilla:} full greedy reasoning at every step.
+\item \textbf{B2 Prompt lookup:} model-free $n$-gram speculative decoding that drafts from the prompt. Its output equals B1 by construction; its latency is estimated from the measured number of forward passes and per-pass cost, not measured end to end.
+\item \textbf{B3 Re-reason every $k$} ($k=2,5,10$): reasons on every $k$-th step and reuses that trace without verification in between, modeling low-frequency dual systems~\cite{chen2024asyncdriver}.
+\item \textbf{ThinkOnce:} temporal drafts (lossless), and \textbf{ThinkOnce + deadline}, which adds the scheduler.
+\end{itemize}
+
+\textit{Metrics.} Stage-wise and end-to-end latency (mean, p50, p95, p99); sequential decode passes per step; token-level exact match with B1; deadline-miss rate versus $\alpha$; trajectory deviation from B1 on the same frame and noise (mean L2 distance over the 6.4-s horizon); open-loop ADE against the logged human trajectory; and energy per step.
+
+\textit{Deviations from the proposal.} The proposal targeted Alpamayo-R1 on a 24-GB RTX A5000; we used the newer Alpamayo~1.5 release on an A100 80~GB, which the GPU accounts provided. Our vanilla latency (1,524~ms) is higher than FlashDrive's 717~ms for an unoptimized Alpamayo~\cite{li2026flashdrive} because of the different GPU and because we run unmodified PyTorch without compilation. The Jetson Orin NX profiling was not carried out (Section~\ref{sec:negative}).
+
+%=====================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{RQ1: Where Do Latency and Its Variance Come From?}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{figs/fig2_variance.png}
+\caption{Left: vanilla (B1) step latency versus trace length over 11,000 steps ($r=0.99$; two steps above 100 tokens are not shown). Right: share of step-latency variance contributed by each stage.}
+\label{fig:variance}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/fig1_stage_breakdown.png}
+\caption{Mean latency per control step by stage. ThinkOnce leaves See and Act unchanged and shrinks Think from 686 to 144~ms.}
+\label{fig:stages}
+\end{figure}
+
+\begin{table}[t]
+\caption{Vanilla (B1) Stage Latency over 11,000 Steps}
+\label{tab:stages}
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+Stage & Mean (ms) & Std (ms) & p99 (ms) & Var.\ share \\
+\midrule
+See (prefill) & 437 & 4 & 451 & 0.1\% \\
+Think (decode) & 686 & 317 & 2,040 & 98.8\% \\
+Act (expert) & 401 & 19 & 459 & 1.0\% \\
+\midrule
+Total & 1,524 & 320 & 2,884 & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\obs{1}{Trace decoding is 45\% of the mean step latency but 98.8\% of its variance, so tail latency is set by how much the model writes.}
+This observation is supported by Fig.~\ref{fig:variance}, Fig.~\ref{fig:stages}, and Table~\ref{tab:stages}. Prefill and the action expert have standard deviations of only 4 and 19~ms, while decoding varies by 317~ms. Step latency is almost perfectly linear in trace length ($r=0.99$) at 43.7~ms per token. Traces average 15.7 tokens (median 15, p99 46, range 8--256); one step hit the 256-token limit and took 11.6~s.
+\disc Prefill and the expert process inputs of fixed size, so their cost is nearly constant. Decoding is charged per token, and the number of tokens depends on the scene and on the model's phrasing. Hypothesis H1 holds: any method that aims at the tail must reduce the number of sequential decode passes, while optimizations of prefill (e.g., token pruning~\cite{cao2026fastdrivevla}) mostly shift the mean.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{figs/fig3_redundancy.png}
+\caption{Left: fraction of steps whose trace is identical to the previous step's, shares a reusable prefix, or differs from the first token. Right: distribution of how many consecutive steps a trace persists.}
+\label{fig:redundancy}
+\end{figure*}
+
+\obs{2}{86.1\% of steps reproduce the previous trace exactly, another 8.2\% share a reusable prefix, and only 5.7\% differ from the first token; but changes come in bursts.}
+This observation is supported by Fig.~\ref{fig:redundancy}. On average, 89.6\% of the tokens of a new trace can be taken from the previous one. A trace persists for 6.8 steps on average but only 2 steps at the median, and a clip contains 8.7 distinct traces in 11~s. The following excerpt from one clip shows the typical pattern of long stable stretches and short bursts of rephrasing:
+\begin{center}
+\scriptsize
+\begin{tabular}{@{}rl@{}}
+0.7~s & Keep speed through the intersection since the traffic light is green\\
+0.8~s & Maintain lane and gently accelerate to proceed through the intersection\\
+0.9~s & Accelerate to proceed through the intersection since the\dots\\
+3.1~s & Keep lane since the lane is clear ahead\\
+\end{tabular}
+\end{center}
+\disc At 10~Hz the scene and the decision rarely change within 0.1~s, which is the redundancy ThinkOnce exploits. However, many changes are paraphrases of the same decision that flip back and forth, and a few are real decision changes (e.g., green to red light). Because the two cannot be told apart in advance (Section~\ref{sec:negative}), reuse must be verified rather than assumed, which is exactly the weakness of fixed-interval reuse.
+
+\subsection{RQ2: Is Verified Reuse Fast and Lossless?}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/fig4_latency_cdf.png}
+\caption{CDF of step latency for B1, B2, and ThinkOnce (lossless). ThinkOnce shifts most steps to the prefill + verify + expert floor ($\approx$885~ms).}
+\label{fig:cdf}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/fig7_timeline.png}
+\caption{Step latency over one typical clip. ThinkOnce stays at the floor while the trace is unchanged; each spike is a step where the trace changed and had to be decoded.}
+\label{fig:timeline}
+\end{figure}
+
+\begin{table}[t]
+\caption{Lossless Reuse: Decode Passes, Latency, and Energy}
+\label{tab:lossless}
+\centering
+\begin{tabular}{lrrr}
+\toprule
+ & B1 & B2 (lookup) & ThinkOnce \\
+\midrule
+Decode passes / step & 15.7 & 15.7 & \textbf{3.2} \\
+Mean latency (ms) & 1,524 & 1,524 & \textbf{982} \\
+p50 latency (ms) & 1,507 & 1,518 & \textbf{885} \\
+p95 latency (ms) & 2,037 & 1,936 & \textbf{1,549} \\
+p99 latency (ms) & 2,884 & 2,887 & \textbf{2,420} \\
+Energy / step (J) & 264 & -- & \textbf{172} \\
+Exact match with B1 & -- & 100\% & 98.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\obs{3}{Verifying the previous trace cuts sequential decode passes by 4.8$\times$ and mean latency from 1,524 to 982~ms while keeping the output identical to vanilla, but it only lowers p99 from 2,884 to 2,420~ms.}
+This observation is supported by Fig.~\ref{fig:stages}, Fig.~\ref{fig:cdf}, Fig.~\ref{fig:timeline}, and Table~\ref{tab:lossless}. Decode passes fall from 15.7 to 3.2 per step (the proposal's target was at least 2$\times$) and decode time by 4.75$\times$, giving a 1.55$\times$ end-to-end speedup and 35\% lower energy per step. The median step drops to 885~ms, essentially the floor of prefill + one verification pass + expert. B2 gains nothing, because the prompt contains no text that the trace copies.
+\disc Three points follow. First, the gain comes from the \emph{temporal} source of the draft, not from speculative decoding as such: the same verifier fed with prompt $n$-grams accepts almost nothing. Second, the mean speedup is bounded by Amdahl's law, since See and Act (55\% of the mean) are untouched; ThinkOnce is complementary to prefill and expert optimizations. Third, verification alone does not solve the tail: the slowest steps are exactly those where the trace changes and must be decoded anyway (the spikes in Fig.~\ref{fig:timeline}). This motivates the scheduler of RQ3.
+
+\textit{Is it really lossless?} In bf16, 154 of 11,000 traces (1.4\%) differ from B1. We examined every one of them at the first differing position. The logit gap between the two competing tokens was at most 0.125 (median 0.06) in all 154 cases, and 67 were exact ties under sequential decoding; for 124 steps the batched verification gap was zero or had the opposite sign. By contrast, the median top-1/top-2 gap at other positions of the same traces is 2.06. We then re-ran the 154 steps plus 50 randomly chosen matching steps with all weights cast to fp32, TF32 disabled, and SDPA attention (Table~\ref{tab:fp32}). In fp32 \emph{all} 204 traces are token-identical to fp32 greedy decoding. Only 68 of the 154 fp32 vanilla traces equal their bf16 counterparts, confirming that these steps sit on numerical ties where even vanilla greedy decoding changes with precision. The 1.4\% mismatch is therefore a property of bf16 arithmetic, not of the method, and H2 holds.
+
+\begin{table}[t]
+\caption{fp32 Re-run of bf16 Mismatches}
+\label{tab:fp32}
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Group (bf16 result) & Steps & TO$=$B1 in fp32 & B1$_{\text{fp32}}=$B1$_{\text{bf16}}$ \\
+\midrule
+Mismatched & 154 & 154 (100\%) & 68 \\
+Matched (control) & 50 & 50 (100\%) & 48 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{RQ3: Can Deadline Scheduling Bound the Tail?}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{figs/fig6_deadline.png}
+\caption{Trace-driven evaluation. Left: deadline-miss rate versus budget $D=\alpha\times$ median B1 latency. Right: mean trajectory deviation from B1 (same frame and noise); lossless ThinkOnce has zero deviation by construction.}
+\label{fig:deadline}
+\end{figure*}
+
+\begin{table}[t]
+\caption{Deadline-Miss Rate at Budget $D=\alpha\tilde L$ ($\tilde L=1{,}507$~ms)}
+\label{tab:miss}
+\centering
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+$\alpha$ & B1 & B2 & B3$_{2}$ & B3$_{5}$ & B3$_{10}$ & TO & TO+DL \\
+\midrule
+0.6 & 100 & 100 & 51 & 22 & 12 & 17 & \textbf{3.8} \\
+0.8 & 92 & 92 & 46 & 19 & 9.3 & 12 & \textbf{1.6} \\
+1.0 & 50 & 51 & 25 & 10 & 5.0 & 6.4 & \textbf{2.4} \\
+1.2 & 7.1 & 5.8 & 3.6 & 1.5 & \textbf{0.7} & 2.6 & 1.1 \\
+\bottomrule
+\multicolumn{8}{l}{\footnotesize Values in \%. TO = ThinkOnce, DL = deadline scheduling.}
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Cost of Stale Reasoning (Deviation from B1 in Meters)}
+\label{tab:fidelity}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrr}
+\toprule
+Method & p99 lat. & Stale steps & Mean & p99 & Max \\
+\midrule
+B3, $k=2$ & 2,546 & 7.0\% & 0.031 & 0.65 & 15.7 \\
+B3, $k=5$ & 2,037 & 16.2\% & 0.061 & 1.20 & 15.7 \\
+B3, $k=10$ & 1,702 & 24.2\% & 0.086 & 1.52 & 15.7 \\
+TO (lossless) & 2,420 & 0\% & 0 & 0 & 0 \\
+TO+DL, $\alpha{=}0.8$ & 1,348 & 10.9\%$^{*}$ & 0.051 & -- & -- \\
+\bottomrule
+\multicolumn{6}{l}{\footnotesize Latency in ms. $^{*}$Fallback steps; each uses a trace one step old.}
+\end{tabular}
+\end{table}
+
+\obs{4}{At equal budgets, ThinkOnce with deadline scheduling misses far fewer deadlines than all baselines (1.6\% vs.\ 92\%, 92\%, and 9--46\% at $\alpha=0.8$), while deviating less from vanilla trajectories than re-reasoning every 5 or 10 steps.}
+This observation is supported by Fig.~\ref{fig:deadline}, Table~\ref{tab:miss}, and Table~\ref{tab:fidelity}. At $\alpha=0.8$ ($D=1{,}206$~ms), B1 misses 92\% of deadlines, B3 misses 9--46\% depending on $k$, and ThinkOnce + deadline misses 1.6\% with a p99 latency of 1,348~ms (vs.\ 2,884~ms for B1). The scheduler falls back on 10.9\% of steps, and the resulting mean trajectory deviation from B1 is 0.051~m, below B3 with $k=5$ (0.061~m) and $k=10$ (0.086~m). For $\alpha\ge1.2$ all methods rarely miss and B3 with $k=10$ is marginally best.
+\disc B3 pays a full decode every $k$ steps whether or not the scene changed, and in between reuses reasoning that was never checked: with $k=10$, 24\% of steps act on a trace that differs from what the model would now say, and the worst such step deviates by 15.7~m. ThinkOnce decodes only when the trace actually changed and falls back to stale reasoning only when the deadline forces it, for one step. Three caveats must be stated. (i) Without the scheduler, lossless ThinkOnce misses more deadlines than B3 with $k=10$ (12\% vs.\ 9.3\% at $\alpha=0.8$) and has a higher p99 (2,420 vs.\ 1,702~ms); B3 achieves this by acting on wrong traces on a quarter of the steps. (ii) The scheduler result is a trace-driven simulation that replays the measured stage times; the fallback trajectories are real (the expert was run on the stale draft), but the asynchronous completion of the trace was not implemented, and in a real system it would compete with the next step for the GPU. (iii) The bound is not hard: when the new trace is longer than the draft, $\max(n-m,1)$ underestimates the remaining tokens, and the worst step at $\alpha=0.8$ still took 3.4~s. H3 therefore holds for miss rate and p99 latency, but not for its accuracy clause (Section~\ref{sec:negative}).
+
+\subsection{What Did Not Work}
+\label{sec:negative}
+
+\textit{Open-loop ADE does not separate the methods.} Against logged human trajectories, ADE is 1.518~m for B1 (and identically for lossless ThinkOnce) and 1.517 / 1.514 / 1.514~m for B3 with $k=2/5/10$. Even on the 1,510 steps where the trace changed, acting on the one-step-old trace changes ADE by $-0.0006$~m on average (p95 of the absolute change: 1.21~m). The H3 claim ``lower ADE than B3'' is thus not supported; open-loop ADE averages away rare but large errors such as the 15.7-m deviation above, so we use deviation from B1 as the fidelity metric. Closed-loop evaluation is needed to measure the safety cost of stale reasoning.
+
+\textit{Change-aware gating is ineffective.} The trace changes on 13.9\% of steps. As predictors of a change, ego speed change, image difference, and yaw rate reach ROC AUCs of only 0.57, 0.56, and 0.59 (0.5 is random). The free first-token check catches 41\% of changes. Since a failed verification costs one pass, the wasted verification time is only 3.7~ms per step on average, so a better gate would gain little.
+
+\textit{Not done.} The Jetson Orin NX profiling from the proposal's realistic goals was not carried out; all results use one GPU type. B2 latency is estimated rather than measured, and each clip is replayed for its first 11~s only.
+
+%=====================================================================
+\section{Discussion}
+
+\textit{Lessons learned.} Three lessons go beyond the specific numbers. (1) \emph{Measure the tail, not only the mean.} A mean-latency view would rank ThinkOnce (982~ms) and B3 with $k=10$ (945~ms) as equals; only the p99 and miss-rate view, together with the fidelity view, shows that one is lossless and the other acts on wrong reasoning a quarter of the time. (2) \emph{Verification turns redundancy into a safe speedup.} The redundancy that low-frequency dual systems exploit is real (86\% of steps), but the remaining 14\% are not predictable from cheap signals; one 46-ms verification pass is cheaper than any attempt to predict when reuse is safe. (3) \emph{Lossless claims must be checked numerically.} Our first measurement showed 98.6\% exact match, which could have meant a bug; the tie analysis and the fp32 re-run turned this into evidence that the method is exact and that bf16 greedy decoding itself is unstable on near-ties.
+
+\textit{Why the deadline is the right abstraction.} Driving stacks are periodic: a planner that receives a trajectory 100~ms late has to act on the previous one anyway. ThinkOnce's fallback makes this implicit staleness explicit and bounded. Every fallback uses a trace exactly one step old, and it happens only on the 11\% of steps where fresh reasoning would arrive late, so the system degrades gracefully instead of silently missing its deadline.
+
+\textit{Threats to validity.} \emph{Internal:} all methods share the same prefill and diffusion seed on every frame, so latency and trajectory differences are attributable to the trace alone; however, stage times of fallback and B3 steps are composed from measured stages rather than measured as one run. \emph{External:} results come from one model, one GPU type, and 100 clips of one dataset, replayed open-loop at 10~Hz. A higher control rate would increase redundancy and favor ThinkOnce; a lower one would reduce it. Models that write much longer traces (e.g., AutoVLA~\cite{zhou2025autovla}) would spend a larger share of time in decoding, which makes the potential gain larger. \emph{Construct:} deviation from B1 measures fidelity to the model, not driving safety; open-loop ADE measures neither well, as shown above.
+
+%=====================================================================
+\section{Limitations and Future Work}
+
+ThinkOnce's guarantees are only as strong as its evaluation. The scheduler should be implemented as a real asynchronous runtime with a remaining-length predictor that yields a provable worst-case bound, rather than evaluated by trace replay. The safety cost of one-step-stale reasoning should be measured in closed loop, e.g., in NVIDIA's AlpaSim simulator. Because See and Act now dominate the latency, combining ThinkOnce with visual KV streaming and fewer flow-matching steps~\cite{li2026flashdrive}, and with quantization for embedded GPUs, is the path toward 10-Hz operation. Finally, sampling-based decoding could be supported with speculative sampling~\cite{leviathan2023spec}, which preserves the output distribution rather than the exact tokens.
+
+%=====================================================================
+\section{Conclusion}
+
+Reasoning VLAs regenerate nearly the same trace at every control step, and this regeneration is what makes their latency long-tailed. ThinkOnce treats the previous trace as a free draft and verifies it in one forward pass. On Alpamayo~1.5 over 11,000 steps, this answers our three questions: decoding is 45\% of the mean but 98.8\% of the variance of step latency, and 86\% of traces repeat (RQ1); verified reuse removes 4.8$\times$ of the decode passes, lowers mean latency by 1.55$\times$ and energy by 35\%, and is lossless up to bf16 ties, as the fp32 re-run confirms (RQ2); and deadline-aware fallback to a one-step-old draft cuts the miss rate at $\alpha=0.8$ from 92\% to 1.6\% and p99 latency from 2,884 to 1,348~ms in a trace-driven evaluation (RQ3). The lesson for driving VLAs: do not re-think what has not changed, but check before you reuse.
+
+\section*{Acknowledgment}
+Experiments ran on GPU workstations provided by the CSCI 680 course. The author used Claude (Anthropic) for literature search, coding assistance, and editing; all content was verified by the author.
+
+\begin{thebibliography}{00}
+\bibitem{hwang2024emma} J.-J. Hwang \emph{et al.}, ``EMMA: End-to-end multimodal model for autonomous driving,'' arXiv:2410.23262, 2024.
+\bibitem{tian2024drivevlm} X. Tian \emph{et al.}, ``DriveVLM: The convergence of autonomous driving and large vision-language models,'' in \emph{Proc. Conf. Robot Learning (CoRL)}, 2024.
+\bibitem{nvidia2025ar1} NVIDIA, ``Alpamayo-R1: Bridging reasoning and action prediction for generalizable autonomous driving in the long tail,'' arXiv:2511.00088, 2025.
+\bibitem{liu2022timevar} L. Liu, Y. Wang, and W. Shi, ``Understanding time variations of DNN inference in autonomous driving,'' arXiv:2209.05487, 2022.
+\bibitem{liu2022prophet} L. Liu, Z. Dong, Y. Wang, and W. Shi, ``Prophet: Realizing a predictable real-time perception pipeline for autonomous vehicles,'' in \emph{Proc. IEEE Real-Time Systems Symp. (RTSS)}, 2022.
+\bibitem{chen2024asyncdriver} Y. Chen, Z. Ding, Z. Wang, Y. Wang, L. Zhang, and S. Liu, ``Asynchronous large language model enhanced planner for autonomous driving,'' in \emph{Proc. European Conf. Computer Vision (ECCV)}, 2024.
+\bibitem{leviathan2023spec} Y. Leviathan, M. Kalman, and Y. Matias, ``Fast inference from transformers via speculative decoding,'' in \emph{Proc. Int. Conf. Machine Learning (ICML)}, 2023.
+\bibitem{hu2023uniad} Y. Hu \emph{et al.}, ``Planning-oriented autonomous driving,'' in \emph{Proc. IEEE/CVF Conf. Computer Vision and Pattern Recognition (CVPR)}, 2023.
+\bibitem{black2024pi0} K. Black \emph{et al.}, ``$\pi_0$: A vision-language-action flow model for general robot control,'' arXiv:2410.24164, 2024.
+\bibitem{cao2026fastdrivevla} J. Cao \emph{et al.}, ``FastDriveVLA: Efficient end-to-end driving via plug-and-play reconstruction-based token pruning,'' in \emph{Proc. AAAI Conf. Artificial Intelligence}, 2026.
+\bibitem{luo2025adathinkdrive} Y. Luo \emph{et al.}, ``AdaThinkDrive: Adaptive thinking via reinforcement learning for autonomous driving,'' arXiv:2509.13769, 2025.
+\bibitem{zhou2025autovla} Z. Zhou \emph{et al.}, ``AutoVLA: A vision-language-action model for end-to-end autonomous driving with adaptive reasoning and reinforcement fine-tuning,'' arXiv:2506.13757, 2025.
+\bibitem{li2026flashdrive} Z. Li \emph{et al.}, ``FlashDrive: Flash vision-language-action inference for autonomous driving,'' arXiv:2608.12932, 2026.
+\bibitem{dinh2026rasd} A. D. Dinh, F. Salim, and S. Khan, ``Reasoning-aware speculative decoding for efficient vision-language-action models in autonomous driving,'' arXiv:2606.31160, 2026.
+\bibitem{pei2026slackdrive} X. Pei \emph{et al.}, ``SlackDrive: Reclaiming runtime slack for adaptive driving inference,'' arXiv:2609.28064, 2026.
+\bibitem{oliaro2025suffix} G. Oliaro, Z. Jia, D. Campos, and A. Qiao, ``SuffixDecoding: Extreme speculative decoding for emerging AI applications,'' in \emph{Proc. Advances in Neural Information Processing Systems (NeurIPS)}, 2025.
+\bibitem{xu2025vlacache} S. Xu, Y. Wang, C. Xia, D. Zhu, T. Huang, and C. Xu, ``VLA-Cache: Efficient vision-language-action manipulation via adaptive token caching,'' in \emph{Proc. Advances in Neural Information Processing Systems (NeurIPS)}, 2025.
+\bibitem{dao2024flashattention2} T. Dao, ``FlashAttention-2: Faster attention with better parallelism and work partitioning,'' in \emph{Proc. Int. Conf. Learning Representations (ICLR)}, 2024.
+\bibitem{nvidia2026alpamayorepo} NVIDIA, ``Alpamayo: Inference code and model weights,'' GitHub repository. [Online]. Available: \url{https://github.com/NVlabs/alpamayo} (accessed Oct. 7, 2026).
+\bibitem{nvidiapaidataset} NVIDIA, ``PhysicalAI-Autonomous-Vehicles dataset,'' Hugging Face. [Online]. Available: \url{https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles} (accessed Oct. 7, 2026).
+\end{thebibliography}
+
+\end{document}
